@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Peeling: model visibility and gain outputs (`bin/zest_sky_rfi.jl`, `zest_sky_rfi_ms!`)
+
+Both **off by default**; without them the peel and what is written to the MS are unchanged.
+
+- `--model-column=COL` (`model_column="COL"`): the subtracted model visibilities, i.e. the input minus the
+  output data (the subtracted sources' models with the solved gains applied, less whatever `--restore` gave
+  back), written to MS column COL. The column is created when missing (`ensure_ms_column!`).
+- `--source-model-column=PREFIX` (`source_model_column="PREFIX"`): each solved source's model visibilities
+  with no gains applied (the simulated source as the solver used it, Jy), one MS column `PREFIX_<k>` per
+  source; k is the source's index in the gains file, and the column keyword `TTCALX_SOURCE` holds its name.
+  Applying the saved gains to these columns gives the `--model-column` total (tested).
+- `--save-gains[=SUFFIX]` (`gains_file=path`): the solved gains of every direction as a numpy `.npz`
+  (`write_peel_gains`): `gains` (Nsource, Nant, Nfreq, 2, 2), `gain_flags`, `source_names`, `subtracted`,
+  `frequencies_hz`, `mjd`, `is_diagonal`. A source the divergence guard rejected has `subtracted = false`
+  and its starting gains.
+- The `gains` of a `zest_sky_rfi!` result also carry `names`, the solved source names in order.
+- Tests: `test/test_sky_rfi.jl` ("model column and gains file").
+
 ## v0.5.0 (2026-11-24, gsi v5)
 
 Two speed paths, both **off by default**: with default settings the peeler and the imager behave as in v0.4.0

@@ -60,6 +60,18 @@ OPTIONS:
   --keep-zeros        Do not flag exactly-zero visibilities
   --cpu               Run on CPU threads (start julia with -t N)
   --column=COL        MS data column to read/write [default: CORRECTED_DATA]
+  --model-column=COL  Also write the subtracted model visibilities (input minus output data:
+                      the peeled sources' models with the solved gains applied) to MS column
+                      COL, e.g. MODEL_DATA; created when missing [default: off]
+  --source-model-column=PREFIX  Also write each solved source's model visibilities with no
+                      gains applied (the simulated source, Jy) to its own MS column PREFIX_<k>,
+                      e.g. SOURCE_MODEL_0, SOURCE_MODEL_1, ...; k is the source's index in the
+                      --save-gains file (source_names), and the source name is stored in the
+                      column keyword TTCALX_SOURCE; created when missing [default: off]
+  --save-gains[=SUFFIX]  Also save the solved gains of every direction, one numpy .npz file
+                      per MS next to it: <ms without ".ms"><SUFFIX> [default suffix:
+                      _peel_gains.npz].  Arrays: gains (Nsource, Nant, Nfreq, 2, 2),
+                      gain_flags, source_names, subtracted, frequencies_hz, mjd, is_diagonal
   --verbose           Print every source update (accept / keep_previous / leave_in)
   --quiet             Suppress all output except errors
   --help              Show this help message
@@ -83,6 +95,7 @@ function parse_args(args)
         "smooth_flux" => 0.0, "rfi_smooth_flux" => nothing, "smooth_exempt_flux" => Inf,
         "restore" => "", "restore_below_mhz" => Inf, "restore_offset" => 0.0,
         "precision" => :double, "warm_start" => false,
+        "model_column" => nothing, "source_model_column" => nothing, "gains_suffix" => nothing,
     )
     value(arg) = String(split(arg, "="; limit=2)[2])
     positional = String[]
@@ -107,6 +120,10 @@ function parse_args(args)
             opts["reg"] = Tuple(parse.(Float64, split(value(arg), ",")))
             length(opts["reg"]) in (2, 3) || (println("--reg needs O,T or O,T,L"); exit(1))
         elseif startswith(arg, "--column=");        opts["column"] = value(arg)
+        elseif startswith(arg, "--model-column=");  opts["model_column"] = value(arg)
+        elseif startswith(arg, "--source-model-column="); opts["source_model_column"] = value(arg)
+        elseif arg == "--save-gains";               opts["gains_suffix"] = "_peel_gains.npz"
+        elseif startswith(arg, "--save-gains=");    opts["gains_suffix"] = value(arg)
         elseif arg == "--warm-start";  opts["warm_start"] = true
         elseif startswith(arg, "--precision=");     opts["precision"] = Symbol(value(arg))
         elseif startswith(arg, "--smooth-flux=");   opts["smooth_flux"] = parse(Float64, value(arg))
@@ -130,6 +147,11 @@ function parse_args(args)
     opts["smooth_exempt_flux"] > 0 || (println("--smooth-exempt-flux must be > 0"); exit(1))
     opts["smooth_flux"] + opts["rfi_smooth_flux"] > 0 && opts["reg"] !== nothing &&
         (println("--smooth-flux cannot be combined with --reg"); exit(1))
+    opts["model_column"] == opts["column"] &&
+        (println("--model-column must differ from --column"); exit(1))
+    opts["model_column"] == "" && (println("--model-column needs a column name"); exit(1))
+    opts["source_model_column"] == "" && (println("--source-model-column needs a column name prefix"); exit(1))
+    opts["gains_suffix"] == "" && (println("--save-gains= needs a suffix"); exit(1))
     if length(positional) < 2
         println("Error: Need at least <sources.json> <ms_file>")
         println("Use --help for usage information")
@@ -163,6 +185,10 @@ function main()
         "Device" => opts["gpu"] ? "GPU" : "CPU ($(Threads.nthreads()) threads)",
         "Precision" => "$(opts["precision"])$(opts["warm_start"] ? ", warm start" : "")",
         "Column" => opts["column"],
+        "Model column" => something(opts["model_column"], "not written"),
+        "Source models" => opts["source_model_column"] === nothing ? "not written" :
+            "columns $(opts["source_model_column"])_<k>",
+        "Gains" => opts["gains_suffix"] === nothing ? "not saved" : "<ms>$(opts["gains_suffix"])",
         "MS files" => length(opts["ms_files"]),
     )
 
@@ -185,6 +211,8 @@ function main()
     gains = nothing
     for (i, ms) in enumerate(ms_files)
         log_section("[$i/$(length(ms_files))] $(basename(ms))")
+        gains_file = opts["gains_suffix"] === nothing ? nothing :
+            replace(rstrip(ms, '/'), r"\.ms$" => "") * opts["gains_suffix"]
         t = @elapsed r = zest_sky_rfi_ms!(ms, sky, rfi;
             column=opts["column"], gpu=opts["gpu"], rfi_mode=opts["rfi_mode"],
             solver=opts["solver"], maxiter=opts["maxiter"], tolerance=opts["tolerance"],
@@ -194,11 +222,18 @@ function main()
             smooth_flux=opts["smooth_flux"], rfi_smooth_flux=opts["rfi_smooth_flux"],
             smooth_exempt_flux=opts["smooth_exempt_flux"], restore=restore,
             restore_below_mhz=opts["restore_below_mhz"], restore_offset_deg=opts["restore_offset"],
-            precision=opts["precision"], initial_gains=gains)
+            precision=opts["precision"], initial_gains=gains,
+            model_column=opts["model_column"], source_model_column=opts["source_model_column"],
+            gains_file=gains_file)
         gains = opts["warm_start"] ? r.gains : nothing
         log_substep("Peeled: $(isempty(r.peeled) ? "none" : join(r.peeled, ", "))")
         isempty(r.skipped) || log_substep("Below min elevation: $(join(r.skipped, ", "))")
         r.flagged_zeros > 0 && log_substep("Flagged $(r.flagged_zeros) zero samples")
+        opts["model_column"] === nothing || log_substep("Subtracted model written to column $(opts["model_column"])")
+        for (col, name) in zip(r.source_model_columns, r.gains.names)
+            log_substep("Source model (no gains) written to column $col: $name")
+        end
+        gains_file === nothing || log_substep("Gains saved to $gains_file")
         log_success(@sprintf("Completed in %.2f seconds%s", t, i == 1 ? " (includes JIT)" : ""))
     end
 end

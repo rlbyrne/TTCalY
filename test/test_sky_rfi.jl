@@ -208,5 +208,76 @@ const TIGHT = (maxiter=30, tolerance=1e-8)
             @test residual_power(after) < residual_power(before)
             rm(dir; recursive=true)
         end
+
+        @testset "zest_sky_rfi_ms! model column and gains file" begin
+            dir = mktempdir()
+            ms = joinpath(dir, "test.ms")
+            cp(ms_src, ms)
+            sky = read_gpu_sources(joinpath(dirname(@__DIR__), "sources.json"))
+            before, = read_ms_fast(ms; gpu=false, column="DATA")
+            gains_file = joinpath(dir, "test_gains.npz")
+            @test_throws ArgumentError zest_sky_rfi_ms!(ms, sky; column="DATA", gpu=false, model_column="DATA")
+            @test_throws ArgumentError zest_sky_rfi_ms!(ms, sky; column="DATA", gpu=false, model_column="SRC_0",
+                                                        source_model_column="SRC")
+            r = zest_sky_rfi_ms!(ms, sky; column="DATA", gpu=false, model_column="MODEL_DATA",
+                                 source_model_column="SRC", gains_file=gains_file)
+            after, = read_ms_fast(ms; gpu=false, column="DATA")
+            model, = read_ms_fast(ms; gpu=false, column="MODEL_DATA")
+            # the model column is what was subtracted (MS columns are single precision)
+            for f in (:xx, :xy, :yx, :yy)
+                d = getfield(before, f) .- getfield(after, f)
+                @test maximum(abs, getfield(model, f) .- d) <= 1e-4 * maximum(abs, getfield(before, f))
+            end
+            @test maximum(abs, model.xx) > 0
+            @test !ensure_ms_column!(ms, "MODEL_DATA"; like="DATA")      # already there
+            t = TTCalX.tables.table(ms, ack=false)                        # autocorrelations: zero model
+            a1, a2, m = t.getcol("ANTENNA1"), t.getcol("ANTENNA2"), t.getcol("MODEL_DATA")
+            t.close()
+            @test size(m, 1) == length(a1) && all(iszero, m[a1 .== a2, :, :])
+
+            # per-source models without gains: one column per solved source, equal to genvis_exact!
+            @test r.source_model_columns == ["SRC_$(k - 1)" for k in eachindex(r.gains.names)]
+            _, _, meta, = read_ms_fast(ms; gpu=false, column="DATA")
+            mjd = ms_mjd(ms); geometric_uvw!(meta, mjd)
+            byname = Dict(get_name(s) => s for s in sky)
+            tm = TTCalX.tables.table(ms, ack=false)
+            corrupted = zero(model.xx)                # Σ J_i C_ij J_j^H (xx) over the subtracted sources
+            b1, b2 = meta.baselines[1, :], meta.baselines[2, :]
+            for (col, n) in zip(r.source_model_columns, r.gains.names)
+                @test tm.getcolkeyword(col, "TTCALX_SOURCE") == n
+                got, = read_ms_fast(ms; gpu=false, column=col)
+                want = GPUVisibilities(meta.Nbase, meta.Nfreq; gpu=false)
+                genvis_exact!(want, meta, byname[n], mjd)
+                for f in (:xx, :xy, :yx, :yy)
+                    @test maximum(abs, getfield(got, f) .- getfield(want, f)) <= 1e-5 * maximum(abs, want.xx)
+                end
+                @test maximum(abs, got.xx) > 0
+                n in r.peeled || continue
+                c = r.gains.cals[n]
+                J(i) = (c.xx[i, :], c.xy[i, :], c.yx[i, :], c.yy[i, :])
+                (a, b, _, _), (p, q, _, _) = J(b1), J(b2)
+                # (J1 C J2^H)_xx = (a Cxx + b Cyx) conj(p) + (a Cxy + b Cyy) conj(q)
+                corrupted .+= (a .* want.xx .+ b .* want.yx) .* conj.(p) .+ (a .* want.xy .+ b .* want.yy) .* conj.(q)
+            end
+            tm.close()
+            # the gains applied to the per-source models give the subtracted model column
+            @test maximum(abs, corrupted .- model.xx) <= 1e-4 * maximum(abs, model.xx)
+
+            g = TTCalX.np.load(gains_file)
+            names = String.(g.get("source_names"))
+            @test names == r.gains.names && Set(names) == Set(keys(r.gains.cals))
+            J = g.get("gains")
+            Na, Nf = size(r.gains.cals[names[1]].xx)
+            @test size(J) == (length(names), Na, Nf, 2, 2)
+            for (k, n) in enumerate(names), (f, a, b) in ((:xx, 1, 1), (:xy, 1, 2), (:yx, 2, 1), (:yy, 2, 2))
+                @test J[k, :, :, a, b] == Array(getfield(r.gains.cals[n], f))
+            end
+            @test Bool.(g.get("subtracted")) == [n in r.peeled for n in names]
+            @test g.get("frequencies_hz") == r.gains.channels && g.get("mjd")[] == r.gains.mjd
+            @test size(g.get("gain_flags")) == (length(names), Na, Nf)
+            @test g.get("is_diagonal")[] == false
+            g.close()
+            rm(dir; recursive=true)
+        end
     end
 end

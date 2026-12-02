@@ -81,6 +81,31 @@ def write(ms_path, column, index, xx, xy, yx, yy, flags):
         return True
     finally:
         t.close()
+
+
+def ensure_column(ms_path, column, like):
+    t = table(ms_path, readonly=False, ack=False)
+    try:
+        if column in t.colnames():
+            return False
+        from casacore.tables import makecoldesc, maketabdesc
+        dminfo = t.getdminfo(like)
+        dminfo["NAME"] = "TTCalX_" + column
+        t.addcols(maketabdesc(makecoldesc(column, t.getcoldesc(like))), dminfo)
+        t.putcol(column, np.zeros_like(t.getcol(like)))
+        t.flush()
+        return True
+    finally:
+        t.close()
+
+
+def label_column(ms_path, column, key, value):
+    t = table(ms_path, readonly=False, ack=False)
+    try:
+        t.putcolkeyword(column, key, value)
+        t.flush()
+    finally:
+        t.close()
 """
 
 function _fast_io()
@@ -174,5 +199,65 @@ function write_ms_fast!(ms_path::String, vis::GPUVisibilities, baseline_dict::Di
                           np_view(Array(vis.xx)), np_view(Array(vis.xy)),
                           np_view(Array(vis.yx)), np_view(Array(vis.yy)), np_view(Array(vis.flags)))
     ok || write_gpu_to_ms!(ms_path, vis, baseline_dict, Nrows; column=column)
+    nothing
+end
+
+"""
+    ensure_ms_column!(ms_path, column; like="DATA") -> Bool
+
+Add the data column `column` to the MS when it does not have it yet: same
+description and storage manager type as `like`, filled with zeros.  Returns
+whether the column was added.
+"""
+ensure_ms_column!(ms_path::String, column::String; like::String="DATA") =
+    Bool(_fast_io().ensure_column(ms_path, column, like))
+
+"""Set the keyword `key` of the MS column `column` to the string `value`."""
+label_ms_column!(ms_path::String, column::String, key::String, value::String) =
+    (_fast_io().label_column(ms_path, column, key, value); nothing)
+
+"""
+    write_peel_gains(path, result)
+
+Save the gains of a `zest_sky_rfi!` result to the numpy file `path` (`.npz`,
+read with `numpy.load`):
+
+- `gains`: (Nsource, Nant, Nfreq, 2, 2) complex Jones matrices J, with
+  `[..., 0, 0] = xx`, `[..., 0, 1] = xy`, `[..., 1, 0] = yx`, `[..., 1, 1] = yy`.
+  A source's subtracted visibilities on baseline (i, j) are J_i C_ij J_j^H for
+  its model coherency C_ij.  Diagonal (peel) solutions have xy = yx = 0.
+- `gain_flags`: (Nsource, Nant, Nfreq) flags of the solutions
+- `source_names`: (Nsource,) names, in the order the sources were solved
+- `subtracted`: (Nsource,) whether the source was subtracted from the data.
+  A source the divergence guard rejected is not subtracted, and its gains are
+  the starting ones (identity without a warm start).
+- `frequencies_hz`: (Nfreq,) channel frequencies; `mjd`: time of the solve
+- `is_diagonal`: whether the solutions are diagonal Jones (peel) or full (zest)
+"""
+function write_peel_gains(path::String, result)
+    g = result.gains
+    names = hasproperty(g, :names) ? collect(String, g.names) : sort!(collect(String, keys(g.cals)))
+    Nf = length(g.channels)
+    Na = isempty(names) ? 0 : size(g.cals[first(names)].xx, 1)
+    J = zeros(ComplexF64, length(names), Na, Nf, 2, 2)
+    flags = zeros(Bool, length(names), Na, Nf)
+    for (k, n) in enumerate(names)
+        cal = g.cals[n]
+        J[k, :, :, 1, 1] .= Array(cal.xx); J[k, :, :, 1, 2] .= Array(cal.xy)
+        J[k, :, :, 2, 1] .= Array(cal.yx); J[k, :, :, 2, 2] .= Array(cal.yy)
+        flags[k, :, :] .= Array(cal.flags)
+    end
+    np == PyNULL() && copy!(np, pyimport("numpy"))
+    f = pybuiltin("open")(path, "wb")       # a file object: numpy then keeps `path` as given
+    try
+        np.savez(f; gains=PyReverseDims(permutedims(J, 5:-1:1)),
+                 gain_flags=PyReverseDims(permutedims(flags, 3:-1:1)),
+                 source_names=np.array(names, dtype="str"),
+                 subtracted=np.array([n in result.peeled for n in names], dtype="bool"),
+                 frequencies_hz=np.array(Vector{Float64}(g.channels)), mjd=g.mjd,
+                 is_diagonal=!isempty(names) && all(g.cals[n].is_diagonal for n in names))
+    finally
+        f.close()
+    end
     nothing
 end

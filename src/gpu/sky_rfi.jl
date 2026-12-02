@@ -251,7 +251,7 @@ Returns `(peeled, skipped, flagged_zeros, restored, gains)`: names of the subtra
 names of the sky sources below `min_elevation`, newly flagged zero samples,
 `name => (C, offset)` for each restored source, and `gains = (channels, mjd, cals)` with
 `cals = Dict(name => final gains)` (the live calibration objects; a source the guard rejected
-keeps its starting gains).
+keeps its starting gains) and `names` the solved source names in order.
 """
 function zest_sky_rfi!(vis::GPUVisibilities, meta::GPUMetadata, mjd::Float64,
                        sky::AbstractVector, rfi::AbstractVector=GPUSource[];
@@ -374,24 +374,94 @@ function zest_sky_rfi!(vis::GPUVisibilities, meta::GPUMetadata, mjd::Float64,
     end
     (peeled=peeled, skipped=get_name.(sky[.!up]), flagged_zeros=nzero,
      restored=[get_name(s) => r for (s, r) in zip(restored, res)],
-     gains=(channels=Array(meta.channels), mjd=mjd, cals=Dict(solved)))
+     gains=(channels=Array(meta.channels), mjd=mjd, cals=Dict(solved), names=first.(solved)))
 end
 
 """
-    zest_sky_rfi_ms!(ms, sky, rfi=GPUSource[]; column="CORRECTED_DATA", gpu=true, kwargs...)
+    zest_sky_rfi_ms!(ms, sky, rfi=GPUSource[]; column="CORRECTED_DATA", gpu=true,
+                     model_column=nothing, gains_file=nothing, kwargs...)
 
 Read `column` of `ms`, replace its UVW with geometric UVW, run
 `zest_sky_rfi!` (same keywords) and write the result back to `column`.
+
+- `model_column = nothing` or a column name (e.g. "MODEL_DATA"): also write the
+  model visibilities that were subtracted, i.e. the input minus the output data
+  (the sum over the subtracted sources of their models with the solved gains
+  applied, less whatever `restore` gave back).  The column is created when the
+  MS does not have it; it must differ from `column`.
+- `source_model_column = nothing` or a column name prefix (e.g. "SOURCE_MODEL"):
+  also write each solved source's model visibilities with no gains applied (the
+  simulated source, as the solver used it: `genvis_exact!` for sky sources, the
+  near-field model for RFI emitters; Jy) to its own column `<prefix>_<k>`.
+  k = 0, 1, ... is the source's position in the result's `gains.names`, the
+  index along the first axis of the gains file's arrays; the source name is also
+  stored in the column keyword `TTCALX_SOURCE`.  Sources that were solved but
+  not subtracted (guard) get a column too; sky sources below `min_elevation`
+  do not.  Columns are created when missing; returns their names as
+  `source_model_columns` in the result.
+- `gains_file = nothing` or a path: also save the solved gains of every
+  direction there (numpy `.npz`, see `write_peel_gains`).
 """
 function zest_sky_rfi_ms!(ms::String, sky::AbstractVector, rfi::AbstractVector=GPUSource[];
-                          column::String="CORRECTED_DATA", gpu::Bool=true, kwargs...)
+                          column::String="CORRECTED_DATA", gpu::Bool=true,
+                          model_column::Union{Nothing,String}=nothing,
+                          source_model_column::Union{Nothing,String}=nothing,
+                          gains_file::Union{Nothing,String}=nothing, kwargs...)
+    model_column == column &&
+        throw(ArgumentError("zest_sky_rfi_ms!: model_column must differ from column (\"$column\")"))
+    source_model_column === nothing || source_model_column != "" ||
+        throw(ArgumentError("zest_sky_rfi_ms!: source_model_column needs a name"))
+    source_model_column !== nothing && model_column !== nothing &&
+        startswith(model_column, source_model_column * "_") &&
+        throw(ArgumentError("zest_sky_rfi_ms!: model_column \"$model_column\" would collide with the " *
+                            "source_model_column columns \"$(source_model_column)_<k>\""))
     t_read = @elapsed begin
         vis, _, meta, bl, nrows = read_ms_fast(ms; gpu=gpu, column=column)
         mjd = ms_mjd(ms)
         geometric_uvw!(meta, mjd)
     end
+    pols = (:xx, :xy, :yx, :yy)
+    before = model_column === nothing ? nothing : map(f -> Array(getfield(vis, f)), pols)   # host copies
     t_zest = @elapsed (result = zest_sky_rfi!(vis, meta, mjd, sky, rfi; kwargs...))
-    t_write = @elapsed write_ms_fast!(ms, vis, bl, nrows; column=column)
+    t_write = @elapsed begin
+        write_ms_fast!(ms, vis, bl, nrows; column=column)
+        if model_column !== nothing
+            for (b, f) in zip(before, pols)
+                b .-= Array(getfield(vis, f))
+            end
+            ensure_ms_column!(ms, model_column; like=column)
+            write_ms_fast!(ms, GPUVisibilities(before..., Array(vis.flags)), bl, nrows; column=model_column)
+        end
+        gains_file === nothing || write_peel_gains(gains_file, result)
+    end
+    source_columns = String[]
+    t_model = @elapsed if source_model_column !== nothing
+        # the solved sources in order: the sky sources above min_elevation, then the RFI emitters
+        skipped = Set(result.skipped)
+        solved = vcat([s for s in sky if !(get_name(s) in skipped)], collect(rfi))
+        get_name.(solved) == result.gains.names ||
+            error("zest_sky_rfi_ms!: cannot match the solved sources to the source lists (duplicate names?)")
+        dev = _is_gpu(vis.xx)
+        flags = Array(vis.flags)
+        coh = GPUVisibilities(meta.Nbase, meta.Nfreq; gpu=dev)
+        for (k, s) in enumerate(solved)
+            foreach(f -> fill!(getfield(coh, f), 0), pols)
+            if is_rfi(s)
+                gpu_genvis!(coh, meta, s, meta.phase_center_ra, meta.phase_center_dec, 0.0)
+            else
+                genvis_exact!(coh, meta, s, mjd)
+            end
+            col = "$(source_model_column)_$(k - 1)"
+            col == column && error("zest_sky_rfi_ms!: source model column \"$col\" is the data column")
+            ensure_ms_column!(ms, col; like=column)
+            write_ms_fast!(ms, GPUVisibilities(map(f -> Array(getfield(coh, f)), pols)..., flags), bl, nrows;
+                           column=col)
+            label_ms_column!(ms, col, "TTCALX_SOURCE", get_name(s))
+            push!(source_columns, col)
+        end
+    end
+    source_model_column === nothing || log_detail(@sprintf("timing: source models %.2f s", t_model))
+    result = merge(result, (source_model_columns=source_columns,))
     log_detail(@sprintf("timing: read %.2f s, zest %.2f s, write %.2f s", t_read, t_zest, t_write))
     result
 end

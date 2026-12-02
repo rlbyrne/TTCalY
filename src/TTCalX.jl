@@ -56,7 +56,7 @@ export genvis_exact!, exact_model_tables
 export PhaseRegularization, phase_regularization, regularized_fraction, antenna_planar_distances
 export tukey_prior, regularize_element
 export mask_short_baselines!, stefcal_steps!, solve_gains!, host_makesquare!
-export read_ms_fast, write_ms_fast!
+export read_ms_fast, write_ms_fast!, ensure_ms_column!, label_ms_column!, write_peel_gains
 export residual_power, flag_zero_visibilities!, max_gain_amplitude, guarded_zest!
 export source_elevation_deg, zest_sky_rfi!, zest_sky_rfi_ms!, restore_point_sources!
 export PeelWorkspace, workspace_bytes, free_workspace!

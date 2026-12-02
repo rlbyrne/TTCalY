@@ -60,8 +60,12 @@ Pass many MSes in one call: the first pays ~1 min of compilation, the rest take 
 | `--smooth-flux=S` | directions much fainter than S Jy get one gain per band, so they cannot absorb other sources |
 | `--restore=FILE`, `--restore-offset=0.5` | give back what peeling took from known point sources (e.g. Jupiter; name must not be exactly "Jupiter"), position searched on Stokes V |
 | `--precision=mixed`, `--warm-start` | single-precision normal equations; start from the previous snapshot's gains (~4 s → ~1 s per snapshot) |
+| `--model-column=COL` | also write the subtracted model visibilities (input minus output data: the peeled sources' models with the solved gains applied) to MS column COL, created when missing |
+| `--source-model-column=PREFIX` | also write each solved source's model visibilities with no gains applied (the simulated source, Jy) to its own MS column `PREFIX_<k>`; k is the source's index in the `--save-gains` file, and the name is in the column keyword `TTCALX_SOURCE` |
+| `--save-gains[=SUFFIX]` | also save every direction's solved gains to `<ms without .ms><SUFFIX>` (default `_peel_gains.npz`; numpy arrays `gains` (Nsource, Nant, Nfreq, 2, 2), `gain_flags`, `source_names`, `subtracted`, `frequencies_hz`, `mjd`, `is_diagonal`) |
 
-From Julia: `zest_sky_rfi_ms!(ms, sky, rfi; kwargs...)`, or `zest_sky_rfi!` on visibilities in
+From Julia: `zest_sky_rfi_ms!(ms, sky, rfi; kwargs...)` (the three outputs above are its
+`model_column`, `source_model_column` and `gains_file` keywords; `write_peel_gains` documents the gains file), or `zest_sky_rfi!` on visibilities in
 memory. Opt-in speed paths for long-running processes: `fast_kernels!(true)` (faster GPU kernels,
 equal to rounding) and `zest_sky_rfi!(...; workspace=PeelWorkspace())` (reuses ~2 GB of GPU buffers
 across calls, bitwise the same results). With both, `zest_sky_rfi!(...; peel_fast=true)` (rk4,
